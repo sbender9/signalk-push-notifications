@@ -375,7 +375,8 @@ const start = (app: ServerAPI): Plugin => {
         title: 'API Gateway URL',
         description:
           'HTTPS base URL of the push notification API Gateway stage',
-        type: 'string'
+        type: 'string',
+        default: 'https://hgrql9alak.execute-api.us-east-1.amazonaws.com/prod'
       },
       localPushSSIDs: {
         title: 'Local Push SSIDs',
