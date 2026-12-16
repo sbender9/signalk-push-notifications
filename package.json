@@ -9,6 +9,7 @@
     "lint": "eslint --fix --format compact .",
     "ci-lint": "eslint && prettier --check .",
     "ci-test": "npm run build && npm run test && npm run ci-lint",
+    "test:gateway": "npm run build && node --test test/gateway.test.mjs",
     "format": "npm run prettier && npm run lint",
     "build": "tsc",
     "watch": "npm run build -- -w"
@@ -23,7 +24,6 @@
   },
   "license": "ISC",
   "dependencies": {
-    "@aws-sdk/client-lambda": "^3.670.0",
     "@aws-sdk/client-s3": "^3.651.1",
     "@aws-sdk/client-sns": "^3.651.1",
     "baconjs": "^0.7.88",

@@ -21,10 +21,9 @@ import { Socket, Server, createServer } from 'net'
 import path from 'path'
 import fs from 'fs'
 import * as _ from 'lodash'
-import { InvokeCommand, LambdaClient, LogType } from '@aws-sdk/client-lambda'
 import split = require('split')
 import request = require('request')
-import { icon } from './icon'
+import { invokeGateway } from './gateway'
 
 interface Device {
   deviceToken?: string
@@ -57,6 +56,7 @@ interface PushSocket extends Socket {
 
 interface PluginConfig {
   enableRemotePush?: boolean
+  apiGatewayUrl?: string
   localPushSSIDs?: string
   localPushPort?: number
   emergencyCritical?: boolean
@@ -82,11 +82,6 @@ interface ValuePair {
 interface TokenInfo {
   token: string
   production: boolean
-}
-
-interface LambdaResponse {
-  logs: string
-  result: string
 }
 
 interface APSAlert {
@@ -120,12 +115,13 @@ const start = (app: ServerAPI): Plugin => {
   let idSequence = 0
   const pushSockets: PushSocket[] = []
   const switchStates: { [path: string]: any } = {}
-  let decodedIcon: any
   const repeatingNotifications: { [path: string]: NodeJS.Timeout } = {}
 
   plugin.start = function (props: PluginConfig) {
-    decodedIcon = JSON.parse(Buffer.from(icon, 'base64').toString('utf8'))
     config = props
+    if (props.enableRemotePush !== false && !props.apiGatewayUrl) {
+      app.error('Remote push requires an API Gateway URL in plugin settings')
+    }
     setupSubscriptions()
     start_local_server()
   }
@@ -375,6 +371,13 @@ const start = (app: ServerAPI): Plugin => {
         type: 'boolean',
         default: true
       },
+      apiGatewayUrl: {
+        title: 'API Gateway URL',
+        description:
+          'HTTPS base URL of the push notification API Gateway stage',
+        type: 'string',
+        default: 'https://hgrql9alak.execute-api.us-east-1.amazonaws.com/prod'
+      },
       localPushSSIDs: {
         title: 'Local Push SSIDs',
         description:
@@ -564,11 +567,10 @@ const start = (app: ServerAPI): Plugin => {
     if (body.tokens.length > 0) {
       app.debug('sending controls push body: %j', body)
 
-      invokeLambda('sendControlUpdate', body)
+      invokeGateway(config.apiGatewayUrl, 'sendControlUpdate', body)
         .then((response) => {
-          app.debug(response.logs)
-          app.debug(response.result)
-          const result = JSON.parse(response.result)
+          app.debug(response)
+          const result = JSON.parse(response)
           if (
             result.body &&
             result.body.failed &&
@@ -856,15 +858,14 @@ const start = (app: ServerAPI): Plugin => {
 
     app.debug('sending background push to tokens %j : %j', tokens, aps)
 
-    invokeLambda('sendAlertPush', {
+    invokeGateway(config.apiGatewayUrl, 'sendAlertPush', {
       type: 'background',
       tokens,
       aps,
       test: false
     })
       .then((response) => {
-        app.debug(response.logs)
-        app.debug(response.result)
+        app.debug(response)
       })
       .catch((err) => {
         app.error(err)
@@ -985,7 +986,7 @@ const start = (app: ServerAPI): Plugin => {
 
     app.debug('sending alert to tokens %j : %j', tokens, aps)
 
-    invokeLambda('sendAlertPush', {
+    invokeGateway(config.apiGatewayUrl, 'sendAlertPush', {
       type: 'alert',
       tokens,
       aps,
@@ -997,8 +998,7 @@ const start = (app: ServerAPI): Plugin => {
         isCriticalNotification(path, lastState)
     })
       .then((response) => {
-        app.debug(response.logs)
-        app.debug(response.result)
+        app.debug(response)
       })
       .catch((err) => {
         app.error(err)
@@ -1112,23 +1112,6 @@ const start = (app: ServerAPI): Plugin => {
         return socket.device?.deviceName === device.deviceName
       }
     })
-  }
-
-  async function invokeLambda(
-    functionName: string,
-    payload: any
-  ): Promise<LambdaResponse> {
-    const client = new LambdaClient(decodedIcon)
-    const command = new InvokeCommand({
-      FunctionName: functionName,
-      Payload: JSON.stringify(payload),
-      LogType: LogType.Tail
-    })
-
-    const { Payload, LogResult } = await client.send(command)
-    const result = Buffer.from(Payload!).toString()
-    const logs = Buffer.from(LogResult!, 'base64').toString()
-    return { logs, result }
   }
 
   return plugin
