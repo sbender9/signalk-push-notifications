@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { setImmediate } from 'node:timers'
 import {
@@ -125,6 +126,24 @@ function startPlugin(t, devices, respond) {
         ]
       })
       await settle()
+    },
+    deviceEnabled(body) {
+      const result = { status: 200 }
+      routes['/wsk/push/deviceEnabled'](
+        { body },
+        {
+          status: (status) => {
+            result.status = status
+          },
+          send: (text) => {
+            result.text = text
+          },
+          json: (value) => {
+            result.json = value
+          }
+        }
+      )
+      return result
     },
     async register(device) {
       await new Promise((resolve) =>
@@ -273,4 +292,38 @@ test('removes control tokens APNs reports as bad', async (t) => {
       .controls,
     [{ token: 'good-control' }]
   )
+})
+
+test('deviceEnabled reports whether a signed credential is stored, by hash only', (t) => {
+  const plugin = startPlugin(
+    t,
+    {
+      signed: {
+        deviceToken: 'signed',
+        deviceName: 'iPhone',
+        production: true,
+        signedToken: 'credential'
+      },
+      unsigned: { deviceToken: 'unsigned', deviceName: 'iPad', production: false }
+    },
+    () => reply({})
+  )
+  assert.deepEqual(plugin.deviceEnabled({ deviceToken: 'signed' }), {
+    status: 200,
+    json: {
+      registered: true,
+      production: true,
+      hasSignedToken: true,
+      signedTokenSha256: createHash('sha256').update('credential').digest('hex')
+    }
+  })
+  assert.deepEqual(plugin.deviceEnabled({ deviceToken: 'unsigned' }), {
+    status: 200,
+    json: { registered: true, production: false, hasSignedToken: false }
+  })
+  assert.deepEqual(plugin.deviceEnabled({ deviceToken: 'unknown' }), {
+    status: 404,
+    text: 'Not registered'
+  })
+  assert.equal(plugin.deviceEnabled({}).status, 400)
 })

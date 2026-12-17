@@ -19,6 +19,7 @@ import { ServerAPI, Plugin, Delta } from '@signalk/server-api'
 import { Router, Request, Response } from 'express'
 import { Socket, Server, createServer } from 'net'
 import path from 'path'
+import { createHash } from 'crypto'
 import fs from 'fs'
 import * as _ from 'lodash'
 import split = require('split')
@@ -216,11 +217,29 @@ const start = (app: ServerAPI): Plugin => {
       app.debug('checking enabled: %j', key)
 
       const devices = readJson(app, 'devices', plugin.id)
-      if (devices[key] == null) {
+      const registered: Device | undefined = devices[key]
+      if (registered == null) {
         res.status(404)
         res.send('Not registered')
       } else {
-        res.send('Device is registered')
+        // Older apps only check for a 200. Newer ones use this to re-register
+        // when the stored credential is missing or stale. Only a hash of the
+        // credential is returned, never the credential itself.
+        const signedToken = registered.signedToken
+        const hasSignedToken =
+          typeof signedToken === 'string' && signedToken.length > 0
+        res.json({
+          registered: true,
+          production: registered.production,
+          hasSignedToken,
+          ...(hasSignedToken
+            ? {
+                signedTokenSha256: createHash('sha256')
+                  .update(signedToken)
+                  .digest('hex')
+              }
+            : {})
+        })
       }
     })
 
