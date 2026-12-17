@@ -23,7 +23,12 @@ import fs from 'fs'
 import * as _ from 'lodash'
 import split = require('split')
 import request = require('request')
-import { invokeGateway } from './gateway'
+import {
+  invokeGateway,
+  parseResponseBody,
+  credentialRejections,
+  GatewayHttpError
+} from './gateway'
 
 interface Device {
   deviceToken?: string
@@ -116,6 +121,9 @@ const start = (app: ServerAPI): Plugin => {
   let server: Server | null = null
   let idSequence = 0
   const pushSockets: PushSocket[] = []
+  // Credential problems already logged, by "token|production", so repeated
+  // pushes don't flood the log. Cleared when the device registers again.
+  const reportedRejections = new Map<string, string>()
   const switchStates: { [path: string]: any } = {}
   const repeatingNotifications: { [path: string]: NodeJS.Timeout } = {}
 
@@ -190,6 +198,7 @@ const start = (app: ServerAPI): Plugin => {
 
       const devices = readJson(app, 'devices', plugin.id)
       devices[device.deviceToken] = device
+      reportedRejections.delete(`${device.deviceToken}|${device.production}`)
       saveJson(app, 'devices', plugin.id, devices, res)
     })
 
@@ -572,18 +581,60 @@ const start = (app: ServerAPI): Plugin => {
       invokeGateway(config.secureApiGatewayUrl, 'sendControlUpdate', body)
         .then((response) => {
           app.debug(response)
-          const result = JSON.parse(response)
-          if (
-            result.body &&
-            result.body.failed &&
-            result.body.failed.length > 0
-          ) {
-            removeBadTokens(app, device, path, result.body.failed)
+          const body = reportRejections(response, [device])
+          const failed = body?.failed
+          if (Array.isArray(failed) && failed.length > 0) {
+            removeBadTokens(app, device, path, failed)
           }
         })
         .catch((err) => {
-          app.error(err)
+          reportGatewayError(err, [device])
         })
+    }
+  }
+
+  const rejectionDescriptions: { [reason: string]: string } = {
+    expired: 'has expired',
+    invalid: 'is not valid',
+    unsigned: 'is missing (WilhelmSK needs to be updated)'
+  }
+
+  /**
+   * Logs destinations the push relay rejected for missing, expired or invalid
+   * credentials, and returns the parsed response body. Each device problem is
+   * logged once until it changes or the device registers again. Tokens and
+   * credentials are never logged.
+   */
+  function reportRejections(response: string, devices: Device[]): any {
+    const body = parseResponseBody(response)
+    for (const rejection of credentialRejections(body)) {
+      const key = `${rejection.token}|${rejection.production}`
+      if (reportedRejections.get(key) === rejection.reason) {
+        continue
+      }
+      reportedRejections.set(key, rejection.reason)
+      const device = devices.find((d) => d.deviceToken === rejection.token)
+      const name = device?.deviceName ?? 'a device'
+      const problem =
+        rejectionDescriptions[rejection.reason] ??
+        `was rejected (${rejection.reason})`
+      app.error(
+        `Push notification credential for ${name} ${problem}. Open WilhelmSK on that device while connected to this server, or turn its Remote Push Notifications off and on, to renew it.`
+      )
+    }
+    return body
+  }
+
+  /** Logs a failed push route call, including any rejected credentials. */
+  function reportGatewayError(err: any, devices: Device[]): void {
+    if (err instanceof GatewayHttpError) {
+      const error = parseResponseBody(err.body)?.error
+      app.error(
+        typeof error === 'string' ? `${err.message}: ${error}` : err.message
+      )
+      reportRejections(err.body, devices)
+    } else {
+      app.error(err)
     }
   }
 
@@ -873,9 +924,10 @@ const start = (app: ServerAPI): Plugin => {
     })
       .then((response) => {
         app.debug(response)
+        reportRejections(response, devices)
       })
       .catch((err) => {
-        app.error(err)
+        reportGatewayError(err, devices)
       })
   }
 
@@ -1011,9 +1063,10 @@ const start = (app: ServerAPI): Plugin => {
     })
       .then((response) => {
         app.debug(response)
+        reportRejections(response, devices)
       })
       .catch((err) => {
-        app.error(err)
+        reportGatewayError(err, devices)
       })
   }
 

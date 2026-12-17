@@ -32,6 +32,27 @@ function describeError(error: unknown): string {
   return details.join('; ')
 }
 
+/** An HTTP error status from a push route, with the response body. */
+export class GatewayHttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly body: string
+  ) {
+    super(message)
+    this.name = 'GatewayHttpError'
+  }
+}
+
+/** Parses a push route's JSON response body, or returns undefined. */
+export function parseResponseBody(text: string): any {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+
 export async function invokeGateway(
   baseUrl: string | undefined,
   functionName: PushFunction,
@@ -72,7 +93,17 @@ export async function invokeGateway(
     })
   }
   if (!response.ok) {
-    throw new Error(`${context} request failed with HTTP ${response.status}`)
+    let text = ''
+    try {
+      text = await response.text()
+    } catch {
+      // The status alone is reported.
+    }
+    throw new GatewayHttpError(
+      `${context} request failed with HTTP ${response.status}`,
+      response.status,
+      text
+    )
   }
   try {
     return await response.text()
@@ -81,4 +112,25 @@ export async function invokeGateway(
       cause: error
     })
   }
+}
+
+export type CredentialRejectionReason = 'expired' | 'invalid' | 'unsigned'
+
+export interface CredentialRejection {
+  token: string
+  production: boolean
+  reason: CredentialRejectionReason | string
+}
+
+/** Destinations the push relay reported as having no valid credential. */
+export function credentialRejections(body: any): CredentialRejection[] {
+  if (!body || typeof body !== 'object' || !Array.isArray(body.rejected)) {
+    return []
+  }
+  return body.rejected.filter(
+    (entry: any) =>
+      entry &&
+      typeof entry.token === 'string' &&
+      typeof entry.reason === 'string'
+  )
 }
