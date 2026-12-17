@@ -38,7 +38,7 @@ export async function invokeGateway(
   payload: unknown
 ): Promise<string> {
   if (!baseUrl) {
-    baseUrl = 'https://hgrql9alak.execute-api.us-east-1.amazonaws.com/prod'
+    baseUrl = 'https://api.wilhelmsk.com/push'
   }
 
   const url = new URL(baseUrl)
@@ -55,7 +55,7 @@ export async function invokeGateway(
   }
   url.pathname = `${url.pathname.replace(/\/+$/, '')}/${functionName}`
 
-  const context = `API Gateway ${functionName} at ${url.origin}`
+  const context = `API Gateway ${functionName} at ${url}`
   const body = JSON.stringify(payload)
   let response: Response
   try {

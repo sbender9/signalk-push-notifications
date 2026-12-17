@@ -29,12 +29,23 @@ test('posts the unchanged payload to the selected gateway route', async (t) => {
   assert.deepEqual(JSON.parse(fetch.mock.calls[0].arguments[1].body), payload)
 })
 
-test('rejects missing or insecure gateway URLs before sending', async (t) => {
-  const fetch = t.mock.method(globalThis, 'fetch')
-  await assert.rejects(
-    invokeGateway(undefined, 'sendAlertPush', {}),
-    /requires an API Gateway URL/
+test('uses the default gateway URL when none is provided', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => ({
+    ok: true,
+    text: async () => 'ok'
+  }))
+
+  assert.equal(await invokeGateway(undefined, 'sendAlertPush', {}), 'ok')
+  assert.equal(
+    fetch.mock.calls[0].arguments[0].href,
+    'https://hgrql9alak.execute-api.us-east-1.amazonaws.com/prod/sendAlertPush'
   )
+})
+
+test('rejects insecure gateway URLs before sending', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('Unexpected fetch')
+  })
   await assert.rejects(
     invokeGateway('http://example.com', 'sendAlertPush', {}),
     /must be an HTTPS URL/

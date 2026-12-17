@@ -27,6 +27,7 @@ import { invokeGateway } from './gateway'
 
 interface Device {
   deviceToken?: string
+  signedToken?: string
   deviceName?: string
   production?: boolean
   targetArn?: string
@@ -56,7 +57,7 @@ interface PushSocket extends Socket {
 
 interface PluginConfig {
   enableRemotePush?: boolean
-  apiGatewayUrl?: string
+  secureApiGatewayUrl?: string
   localPushSSIDs?: string
   localPushPort?: number
   emergencyCritical?: boolean
@@ -82,6 +83,7 @@ interface ValuePair {
 interface TokenInfo {
   token: string
   production: boolean
+  signedToken?: string
 }
 
 interface APSAlert {
@@ -119,9 +121,6 @@ const start = (app: ServerAPI): Plugin => {
 
   plugin.start = function (props: PluginConfig) {
     config = props
-    if (props.enableRemotePush !== false && !props.apiGatewayUrl) {
-      app.error('Remote push requires an API Gateway URL in plugin settings')
-    }
     setupSubscriptions()
     start_local_server()
   }
@@ -178,9 +177,12 @@ const start = (app: ServerAPI): Plugin => {
       if (
         device.deviceToken === undefined ||
         device.deviceName === undefined ||
-        device.production === undefined
+        device.production === undefined ||
+        (device.signedToken !== undefined &&
+          (typeof device.signedToken !== 'string' ||
+            device.signedToken.length === 0))
       ) {
-        app.debug('invalid request: %O', device)
+        app.debug('invalid device registration request')
         res.status(400)
         res.send('Invalid Request')
         return
@@ -242,7 +244,7 @@ const start = (app: ServerAPI): Plugin => {
         const deviceToken = req.body.deviceToken
         const paths = req.body.paths
         if (deviceToken === undefined || paths === undefined) {
-          app.debug('invalid request: %O', req.body)
+          app.debug('invalid notification paths registration request')
           res.status(400)
           res.send('Invalid Request')
           return
@@ -258,9 +260,7 @@ const start = (app: ServerAPI): Plugin => {
           res.status(404)
           res.send('Invalid Request')
         } else {
-          app.debug(
-            `register paths for ${device.deviceName} ${JSON.stringify(paths)}`
-          )
+          app.debug(`register paths for ${device.deviceName}`)
           if (device.registeredPaths === undefined) {
             device.registeredPaths = {}
           }
@@ -371,12 +371,11 @@ const start = (app: ServerAPI): Plugin => {
         type: 'boolean',
         default: true
       },
-      apiGatewayUrl: {
+      secureApiGatewayUrl: {
         title: 'API Gateway URL',
         description:
           'HTTPS base URL of the push notification API Gateway stage',
-        type: 'string',
-        default: 'https://hgrql9alak.execute-api.us-east-1.amazonaws.com/prod'
+        type: 'string'
       },
       localPushSSIDs: {
         title: 'Local Push SSIDs',
@@ -526,7 +525,7 @@ const start = (app: ServerAPI): Plugin => {
       const info = registrations[deviceToken]
 
       app.debug(
-        `sending controls: ${JSON.stringify(info.controls)} widgets: ${JSON.stringify(
+        `sending controls: ${JSON.stringify(info.controls.map(({ token }) => ({ token })))} widgets: ${JSON.stringify(
           info.widgets
         )} to ${deviceToken}`
       )
@@ -561,13 +560,16 @@ const start = (app: ServerAPI): Plugin => {
       production: isProd,
       tokens: controls
         .filter((control) => control.token !== undefined)
-        .map((control) => control.token)
+        .map((control) => control.token),
+      deviceToken:
+        device.signedToken !== undefined ? device.deviceToken : undefined,
+      signedToken: device.signedToken
     }
 
     if (body.tokens.length > 0) {
-      app.debug('sending controls push body: %j', body)
+      app.debug('sending controls push to tokens %j', body.tokens)
 
-      invokeGateway(config.apiGatewayUrl, 'sendControlUpdate', body)
+      invokeGateway(config.secureApiGatewayUrl, 'sendControlUpdate', body)
         .then((response) => {
           app.debug(response)
           const result = JSON.parse(response)
@@ -783,8 +785,8 @@ const start = (app: ServerAPI): Plugin => {
       const optionsAsString = fs.readFileSync(filePath, 'utf8')
       try {
         return JSON.parse(optionsAsString)
-      } catch (e: any) {
-        app.error('Could not parse JSON options:' + optionsAsString)
+      } catch {
+        app.error('Could not parse JSON options')
         return {}
       }
     } catch (e: any) {
@@ -849,6 +851,7 @@ const start = (app: ServerAPI): Plugin => {
     const tokens: TokenInfo[] = devices.map((device) => {
       return {
         token: device.deviceToken!,
+        signedToken: device.signedToken,
         production:
           device.targetArn !== undefined
             ? device.targetArn.indexOf('APNS_SANDBOX') === -1
@@ -856,9 +859,13 @@ const start = (app: ServerAPI): Plugin => {
       }
     })
 
-    app.debug('sending background push to tokens %j : %j', tokens, aps)
+    app.debug(
+      'sending background push to tokens %j : %j',
+      tokens.map(({ token, production }) => ({ token, production })),
+      aps
+    )
 
-    invokeGateway(config.apiGatewayUrl, 'sendAlertPush', {
+    invokeGateway(config.secureApiGatewayUrl, 'sendAlertPush', {
       type: 'background',
       tokens,
       aps,
@@ -977,6 +984,7 @@ const start = (app: ServerAPI): Plugin => {
     const tokens: TokenInfo[] = devices.map((device) => {
       return {
         token: device.deviceToken!,
+        signedToken: device.signedToken,
         production:
           device.targetArn !== undefined
             ? device.targetArn.indexOf('APNS_SANDBOX') === -1
@@ -984,9 +992,13 @@ const start = (app: ServerAPI): Plugin => {
       }
     })
 
-    app.debug('sending alert to tokens %j : %j', tokens, aps)
+    app.debug(
+      'sending alert to tokens %j : %j',
+      tokens.map(({ token, production }) => ({ token, production })),
+      aps
+    )
 
-    invokeGateway(config.apiGatewayUrl, 'sendAlertPush', {
+    invokeGateway(config.secureApiGatewayUrl, 'sendAlertPush', {
       type: 'alert',
       tokens,
       aps,
