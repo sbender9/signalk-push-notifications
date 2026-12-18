@@ -19,14 +19,21 @@ import { ServerAPI, Plugin, Delta } from '@signalk/server-api'
 import { Router, Request, Response } from 'express'
 import { Socket, Server, createServer } from 'net'
 import path from 'path'
+import { createHash } from 'crypto'
 import fs from 'fs'
 import * as _ from 'lodash'
 import split = require('split')
 import request = require('request')
-import { invokeGateway } from './gateway'
+import {
+  invokeGateway,
+  parseResponseBody,
+  credentialRejections,
+  GatewayHttpError
+} from './gateway'
 
 interface Device {
   deviceToken?: string
+  signedToken?: string
   deviceName?: string
   production?: boolean
   targetArn?: string
@@ -56,7 +63,7 @@ interface PushSocket extends Socket {
 
 interface PluginConfig {
   enableRemotePush?: boolean
-  apiGatewayUrl?: string
+  secureApiGatewayUrl?: string
   localPushSSIDs?: string
   localPushPort?: number
   emergencyCritical?: boolean
@@ -82,6 +89,7 @@ interface ValuePair {
 interface TokenInfo {
   token: string
   production: boolean
+  signedToken?: string
 }
 
 interface APSAlert {
@@ -114,14 +122,14 @@ const start = (app: ServerAPI): Plugin => {
   let server: Server | null = null
   let idSequence = 0
   const pushSockets: PushSocket[] = []
+  // Credential problems already logged, by "token|production", so repeated
+  // pushes don't flood the log. Cleared when the device registers again.
+  const reportedRejections = new Map<string, string>()
   const switchStates: { [path: string]: any } = {}
   const repeatingNotifications: { [path: string]: NodeJS.Timeout } = {}
 
   plugin.start = function (props: PluginConfig) {
     config = props
-    if (props.enableRemotePush !== false && !props.apiGatewayUrl) {
-      app.error('Remote push requires an API Gateway URL in plugin settings')
-    }
     setupSubscriptions()
     start_local_server()
   }
@@ -178,9 +186,12 @@ const start = (app: ServerAPI): Plugin => {
       if (
         device.deviceToken === undefined ||
         device.deviceName === undefined ||
-        device.production === undefined
+        device.production === undefined ||
+        (device.signedToken !== undefined &&
+          (typeof device.signedToken !== 'string' ||
+            device.signedToken.length === 0))
       ) {
-        app.debug('invalid request: %O', device)
+        app.debug('invalid device registration request')
         res.status(400)
         res.send('Invalid Request')
         return
@@ -188,6 +199,7 @@ const start = (app: ServerAPI): Plugin => {
 
       const devices = readJson(app, 'devices', plugin.id)
       devices[device.deviceToken] = device
+      reportedRejections.delete(`${device.deviceToken}|${device.production}`)
       saveJson(app, 'devices', plugin.id, devices, res)
     })
 
@@ -205,11 +217,29 @@ const start = (app: ServerAPI): Plugin => {
       app.debug('checking enabled: %j', key)
 
       const devices = readJson(app, 'devices', plugin.id)
-      if (devices[key] == null) {
+      const registered: Device | undefined = devices[key]
+      if (registered == null) {
         res.status(404)
         res.send('Not registered')
       } else {
-        res.send('Device is registered')
+        // Older apps only check for a 200. Newer ones use this to re-register
+        // when the stored credential is missing or stale. Only a hash of the
+        // credential is returned, never the credential itself.
+        const signedToken = registered.signedToken
+        const hasSignedToken =
+          typeof signedToken === 'string' && signedToken.length > 0
+        res.json({
+          registered: true,
+          production: registered.production,
+          hasSignedToken,
+          ...(hasSignedToken
+            ? {
+                signedTokenSha256: createHash('sha256')
+                  .update(signedToken)
+                  .digest('hex')
+              }
+            : {})
+        })
       }
     })
 
@@ -242,7 +272,7 @@ const start = (app: ServerAPI): Plugin => {
         const deviceToken = req.body.deviceToken
         const paths = req.body.paths
         if (deviceToken === undefined || paths === undefined) {
-          app.debug('invalid request: %O', req.body)
+          app.debug('invalid notification paths registration request')
           res.status(400)
           res.send('Invalid Request')
           return
@@ -258,9 +288,7 @@ const start = (app: ServerAPI): Plugin => {
           res.status(404)
           res.send('Invalid Request')
         } else {
-          app.debug(
-            `register paths for ${device.deviceName} ${JSON.stringify(paths)}`
-          )
+          app.debug(`register paths for ${device.deviceName}`)
           if (device.registeredPaths === undefined) {
             device.registeredPaths = {}
           }
@@ -371,12 +399,11 @@ const start = (app: ServerAPI): Plugin => {
         type: 'boolean',
         default: true
       },
-      apiGatewayUrl: {
+      secureApiGatewayUrl: {
         title: 'API Gateway URL',
         description:
           'HTTPS base URL of the push notification API Gateway stage',
-        type: 'string',
-        default: 'https://hgrql9alak.execute-api.us-east-1.amazonaws.com/prod'
+        type: 'string'
       },
       localPushSSIDs: {
         title: 'Local Push SSIDs',
@@ -526,7 +553,7 @@ const start = (app: ServerAPI): Plugin => {
       const info = registrations[deviceToken]
 
       app.debug(
-        `sending controls: ${JSON.stringify(info.controls)} widgets: ${JSON.stringify(
+        `sending controls: ${JSON.stringify(info.controls.map(({ token }) => ({ token })))} widgets: ${JSON.stringify(
           info.widgets
         )} to ${deviceToken}`
       )
@@ -561,27 +588,72 @@ const start = (app: ServerAPI): Plugin => {
       production: isProd,
       tokens: controls
         .filter((control) => control.token !== undefined)
-        .map((control) => control.token)
+        .map((control) => control.token),
+      deviceToken:
+        device.signedToken !== undefined ? device.deviceToken : undefined,
+      signedToken: device.signedToken
     }
 
     if (body.tokens.length > 0) {
-      app.debug('sending controls push body: %j', body)
+      app.debug('sending controls push to tokens %j', body.tokens)
 
-      invokeGateway(config.apiGatewayUrl, 'sendControlUpdate', body)
+      invokeGateway(config.secureApiGatewayUrl, 'sendControlUpdate', body)
         .then((response) => {
           app.debug(response)
-          const result = JSON.parse(response)
-          if (
-            result.body &&
-            result.body.failed &&
-            result.body.failed.length > 0
-          ) {
-            removeBadTokens(app, device, path, result.body.failed)
+          const body = reportRejections(response, [device])
+          const failed = body?.failed
+          if (Array.isArray(failed) && failed.length > 0) {
+            removeBadTokens(app, device, path, failed)
           }
         })
         .catch((err) => {
-          app.error(err)
+          reportGatewayError(err, [device])
         })
+    }
+  }
+
+  const rejectionDescriptions: { [reason: string]: string } = {
+    expired: 'has expired',
+    invalid: 'is not valid',
+    unsigned: 'is missing (WilhelmSK needs to be updated)'
+  }
+
+  /**
+   * Logs destinations the push relay rejected for missing, expired or invalid
+   * credentials, and returns the parsed response body. Each device problem is
+   * logged once until it changes or the device registers again. Tokens and
+   * credentials are never logged.
+   */
+  function reportRejections(response: string, devices: Device[]): any {
+    const body = parseResponseBody(response)
+    for (const rejection of credentialRejections(body)) {
+      const key = `${rejection.token}|${rejection.production}`
+      if (reportedRejections.get(key) === rejection.reason) {
+        continue
+      }
+      reportedRejections.set(key, rejection.reason)
+      const device = devices.find((d) => d.deviceToken === rejection.token)
+      const name = device?.deviceName ?? 'a device'
+      const problem =
+        rejectionDescriptions[rejection.reason] ??
+        `was rejected (${rejection.reason})`
+      app.error(
+        `Push notification credential for ${name} ${problem}. Open WilhelmSK on that device while connected to this server, or turn its Remote Push Notifications off and on, to renew it.`
+      )
+    }
+    return body
+  }
+
+  /** Logs a failed push route call, including any rejected credentials. */
+  function reportGatewayError(err: any, devices: Device[]): void {
+    if (err instanceof GatewayHttpError) {
+      const error = parseResponseBody(err.body)?.error
+      app.error(
+        typeof error === 'string' ? `${err.message}: ${error}` : err.message
+      )
+      reportRejections(err.body, devices)
+    } else {
+      app.error(err)
     }
   }
 
@@ -778,21 +850,37 @@ const start = (app: ServerAPI): Plugin => {
     name: string,
     id: string
   ): { [key: string]: Device } {
+    let securingFile = false
     try {
       const filePath = pathForPluginId(app, id, name)
-      const optionsAsString = fs.readFileSync(filePath, 'utf8')
+      const fd = fs.openSync(filePath, 'r')
+      let optionsAsString: string
+      try {
+        securingFile = true
+        fs.fchmodSync(fd, 0o600)
+        securingFile = false
+        optionsAsString = fs.readFileSync(fd, 'utf8')
+      } finally {
+        fs.closeSync(fd)
+      }
       try {
         return JSON.parse(optionsAsString)
-      } catch (e: any) {
-        app.error('Could not parse JSON options:' + optionsAsString)
+      } catch {
+        app.error('Could not parse JSON options')
         return {}
       }
     } catch (e: any) {
+      if (securingFile) {
+        app.error('Could not restrict permissions for plugin ' + id + ': ' + e)
+        throw e
+      }
       if (e.code && e.code === 'ENOENT') {
         return {}
       }
       app.error(
-        'Could not find options for plugin ' + id + ', returning empty options'
+        'Could not securely read options for plugin ' +
+          id +
+          ', returning empty options'
       )
       app.error(e.stack)
       return {}
@@ -807,25 +895,36 @@ const start = (app: ServerAPI): Plugin => {
     res?: Response,
     cb?: () => void
   ): void {
-    fs.writeFile(
-      pathForPluginId(app, id, name),
-      JSON.stringify(json, null, 2),
-      function (err) {
-        if (err) {
-          app.debug((err as any).stack || err.toString())
-          app.error(err.message || err.toString())
-          if (res) {
-            res.status(500)
-            res.send(err.message || err)
-          }
-          return
-        } else {
-          if (res) {
-            res.send('Success\n')
-          }
-          if (cb) {
-            cb()
-          }
+    const write = async (): Promise<void> => {
+      const file = await fs.promises.open(
+        pathForPluginId(app, id, name),
+        fs.constants.O_CREAT | fs.constants.O_RDWR,
+        0o600
+      )
+      try {
+        await file.chmod(0o600)
+        await file.truncate(0)
+        await file.writeFile(JSON.stringify(json, null, 2))
+      } finally {
+        await file.close()
+      }
+    }
+
+    void write().then(
+      () => {
+        if (res) {
+          res.send('Success\n')
+        }
+        if (cb) {
+          cb()
+        }
+      },
+      (err: Error) => {
+        app.debug(err.stack || err.toString())
+        app.error(err.message || err.toString())
+        if (res) {
+          res.status(500)
+          res.send(err.message || err.toString())
         }
       }
     )
@@ -849,6 +948,7 @@ const start = (app: ServerAPI): Plugin => {
     const tokens: TokenInfo[] = devices.map((device) => {
       return {
         token: device.deviceToken!,
+        signedToken: device.signedToken,
         production:
           device.targetArn !== undefined
             ? device.targetArn.indexOf('APNS_SANDBOX') === -1
@@ -856,9 +956,13 @@ const start = (app: ServerAPI): Plugin => {
       }
     })
 
-    app.debug('sending background push to tokens %j : %j', tokens, aps)
+    app.debug(
+      'sending background push to tokens %j : %j',
+      tokens.map(({ token, production }) => ({ token, production })),
+      aps
+    )
 
-    invokeGateway(config.apiGatewayUrl, 'sendAlertPush', {
+    invokeGateway(config.secureApiGatewayUrl, 'sendAlertPush', {
       type: 'background',
       tokens,
       aps,
@@ -866,9 +970,10 @@ const start = (app: ServerAPI): Plugin => {
     })
       .then((response) => {
         app.debug(response)
+        reportRejections(response, devices)
       })
       .catch((err) => {
-        app.error(err)
+        reportGatewayError(err, devices)
       })
   }
 
@@ -977,6 +1082,7 @@ const start = (app: ServerAPI): Plugin => {
     const tokens: TokenInfo[] = devices.map((device) => {
       return {
         token: device.deviceToken!,
+        signedToken: device.signedToken,
         production:
           device.targetArn !== undefined
             ? device.targetArn.indexOf('APNS_SANDBOX') === -1
@@ -984,9 +1090,13 @@ const start = (app: ServerAPI): Plugin => {
       }
     })
 
-    app.debug('sending alert to tokens %j : %j', tokens, aps)
+    app.debug(
+      'sending alert to tokens %j : %j',
+      tokens.map(({ token, production }) => ({ token, production })),
+      aps
+    )
 
-    invokeGateway(config.apiGatewayUrl, 'sendAlertPush', {
+    invokeGateway(config.secureApiGatewayUrl, 'sendAlertPush', {
       type: 'alert',
       tokens,
       aps,
@@ -999,9 +1109,10 @@ const start = (app: ServerAPI): Plugin => {
     })
       .then((response) => {
         app.debug(response)
+        reportRejections(response, devices)
       })
       .catch((err) => {
-        app.error(err)
+        reportGatewayError(err, devices)
       })
   }
 
