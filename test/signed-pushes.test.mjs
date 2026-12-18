@@ -66,7 +66,7 @@ test('forwards credentials on alert, background and control pushes without loggi
     }
   }
   const plugin = createPlugin(app)
-  plugin.start({ apiGatewayUrl: 'https://example.com' })
+  plugin.start({ secureApiGatewayUrl: 'https://example.com' })
   t.after(() => {
     plugin.stop()
     fs.unlinkSync(devicesFile)

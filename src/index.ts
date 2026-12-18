@@ -850,9 +850,19 @@ const start = (app: ServerAPI): Plugin => {
     name: string,
     id: string
   ): { [key: string]: Device } {
+    let securingFile = false
     try {
       const filePath = pathForPluginId(app, id, name)
-      const optionsAsString = fs.readFileSync(filePath, 'utf8')
+      const fd = fs.openSync(filePath, 'r')
+      let optionsAsString: string
+      try {
+        securingFile = true
+        fs.fchmodSync(fd, 0o600)
+        securingFile = false
+        optionsAsString = fs.readFileSync(fd, 'utf8')
+      } finally {
+        fs.closeSync(fd)
+      }
       try {
         return JSON.parse(optionsAsString)
       } catch {
@@ -860,11 +870,17 @@ const start = (app: ServerAPI): Plugin => {
         return {}
       }
     } catch (e: any) {
+      if (securingFile) {
+        app.error('Could not restrict permissions for plugin ' + id + ': ' + e)
+        throw e
+      }
       if (e.code && e.code === 'ENOENT') {
         return {}
       }
       app.error(
-        'Could not find options for plugin ' + id + ', returning empty options'
+        'Could not securely read options for plugin ' +
+          id +
+          ', returning empty options'
       )
       app.error(e.stack)
       return {}
@@ -879,25 +895,36 @@ const start = (app: ServerAPI): Plugin => {
     res?: Response,
     cb?: () => void
   ): void {
-    fs.writeFile(
-      pathForPluginId(app, id, name),
-      JSON.stringify(json, null, 2),
-      function (err) {
-        if (err) {
-          app.debug((err as any).stack || err.toString())
-          app.error(err.message || err.toString())
-          if (res) {
-            res.status(500)
-            res.send(err.message || err)
-          }
-          return
-        } else {
-          if (res) {
-            res.send('Success\n')
-          }
-          if (cb) {
-            cb()
-          }
+    const write = async (): Promise<void> => {
+      const file = await fs.promises.open(
+        pathForPluginId(app, id, name),
+        fs.constants.O_CREAT | fs.constants.O_RDWR,
+        0o600
+      )
+      try {
+        await file.chmod(0o600)
+        await file.truncate(0)
+        await file.writeFile(JSON.stringify(json, null, 2))
+      } finally {
+        await file.close()
+      }
+    }
+
+    void write().then(
+      () => {
+        if (res) {
+          res.send('Success\n')
+        }
+        if (cb) {
+          cb()
+        }
+      },
+      (err: Error) => {
+        app.debug(err.stack || err.toString())
+        app.error(err.message || err.toString())
+        if (res) {
+          res.status(500)
+          res.send(err.message || err.toString())
         }
       }
     )

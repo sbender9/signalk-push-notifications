@@ -38,7 +38,7 @@ test('uses the default gateway URL when none is provided', async (t) => {
   assert.equal(await invokeGateway(undefined, 'sendAlertPush', {}), 'ok')
   assert.equal(
     fetch.mock.calls[0].arguments[0].href,
-    'https://hgrql9alak.execute-api.us-east-1.amazonaws.com/prod/sendAlertPush'
+    'https://api.wilhelmsk.com/push/sendAlertPush'
   )
 })
 
@@ -61,7 +61,7 @@ test('rejects unsuccessful gateway responses', async (t) => {
   t.mock.method(globalThis, 'fetch', async () => ({ ok: false, status: 403 }))
   await assert.rejects(
     invokeGateway('https://example.com', 'sendLiveActivityPush', {}),
-    /API Gateway sendLiveActivityPush at https:\/\/example.com request failed with HTTP 403/
+    /API Gateway sendLiveActivityPush at https:\/\/example.com\/sendLiveActivityPush request failed with HTTP 403/
   )
 })
 

@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
-import { setImmediate } from 'node:timers'
+import { setImmediate, setTimeout } from 'node:timers'
 import {
   credentialRejections,
   GatewayHttpError,
@@ -254,6 +254,20 @@ test('logs the rejected credential when a control request is refused', async (t)
 })
 
 test('removes control tokens APNs reports as bad', async (t) => {
+  let resolveSave
+  const saved = new Promise((resolve) => {
+    resolveSave = resolve
+  })
+  const open = fs.promises.open.bind(fs.promises)
+  t.mock.method(fs.promises, 'open', async (...args) => {
+    const file = await open(...args)
+    const close = file.close.bind(file)
+    file.close = async () => {
+      await close()
+      resolveSave()
+    }
+    return file
+  })
   const plugin = startPlugin(
     t,
     {
@@ -285,10 +299,15 @@ test('removes control tokens APNs reports as bad', async (t) => {
   )
   await plugin.switchTo(false)
   await plugin.switchTo(true)
-  await new Promise((resolve) => setImmediate(resolve))
-  const saved = JSON.parse(fs.readFileSync(plugin.devicesFile, 'utf8'))
+  await Promise.race([
+    saved,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('Device save timed out')), 1000).unref()
+    )
+  ])
+  const devices = JSON.parse(fs.readFileSync(plugin.devicesFile, 'utf8'))
   assert.deepEqual(
-    saved['device-token'].registeredPaths['electrical.switches.test.state']
+    devices['device-token'].registeredPaths['electrical.switches.test.state']
       .controls,
     [{ token: 'good-control' }]
   )
