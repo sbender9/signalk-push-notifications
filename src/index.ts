@@ -295,6 +295,16 @@ const start = (app: ServerAPI): Plugin => {
       }
 
       const key = device.deviceId ?? device.deviceToken!;
+      const legacyTokenSha256 = req.body.legacyTokenSha256;
+      if (
+        legacyTokenSha256 !== undefined &&
+        (typeof device.deviceId !== "string" ||
+          typeof legacyTokenSha256 !== "string" ||
+          !/^[0-9a-f]{64}$/.test(legacyTokenSha256))
+      ) {
+        res.status(400).send("Invalid Request");
+        return;
+      }
 
       app.debug("checking push registration");
 
@@ -309,6 +319,17 @@ const start = (app: ServerAPI): Plugin => {
           supportsChannels: true,
           legacy: !registered.channelId,
           channelId: registered.channelId,
+          ...(legacyTokenSha256 === undefined
+            ? {}
+            : {
+                legacyTokenRegistered: Object.entries(devices).some(
+                  ([token, candidate]) =>
+                    /^[0-9a-fA-F]{64,200}$/.test(token) &&
+                    !candidate.channelId &&
+                    createHash("sha256").update(token).digest("hex") ===
+                      legacyTokenSha256,
+                ),
+              }),
           ...(registered.channelSecret
             ? {
                 channelSecretSha256: createHash("sha256")
@@ -740,6 +761,18 @@ const start = (app: ServerAPI): Plugin => {
 
   function reportGatewayError(err: unknown, device: Device): void {
     if (err instanceof GatewayHttpError) {
+      if (err.status === 429 && device.channelId) {
+        app.error(
+          `Push rate limit reached for ${device.deviceName ?? "device"}; the notification was not delivered.`,
+        );
+        return;
+      }
+      if (err.status === 410 && device.channelId) {
+        app.error(
+          `APNs rejected the device token for ${device.deviceName ?? "device"}; reopen WilhelmSK to refresh its registration.`,
+        );
+        return;
+      }
       if (err.status === 403 && device.channelId) {
         if (!reportedChannels.has(device.channelId)) {
           reportedChannels.add(device.channelId);

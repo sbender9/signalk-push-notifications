@@ -112,6 +112,56 @@ test("sends alerts, widgets and controls through a channel without exposing cred
       ),
     );
   }
+  fetch.mock.mockImplementation(async () => ({
+    ok: false,
+    status: 429,
+    text: async () => '{"error":"Channel rate limit exceeded"}',
+  }));
+  onDelta({
+    updates: [
+      {
+        values: [
+          {
+            path: "notifications.rateLimit",
+            value: { message: "Test", state: "warn", method: ["sound"] },
+          },
+        ],
+      },
+    ],
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(
+    logs.some(
+      ([message]) =>
+        message ===
+        "Push rate limit reached for iPhone; the notification was not delivered.",
+    ),
+  );
+  fetch.mock.mockImplementation(async () => ({
+    ok: false,
+    status: 410,
+    text: async () => '{"error":"APNs rejected the device token"}',
+  }));
+  onDelta({
+    updates: [
+      {
+        values: [
+          {
+            path: "notifications.invalidToken",
+            value: { message: "Test", state: "warn", method: ["sound"] },
+          },
+        ],
+      },
+    ],
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(
+    logs.some(
+      ([message]) =>
+        message ===
+        "APNs rejected the device token for iPhone; reopen WilhelmSK to refresh its registration.",
+    ),
+  );
   assert.doesNotMatch(JSON.stringify(logs), new RegExp("c".repeat(43)));
   assert.doesNotMatch(JSON.stringify(logs), /control-id|bbbbbbbbbbbbbbbbbbbb/);
 });

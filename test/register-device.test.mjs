@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
@@ -307,6 +308,23 @@ test("migrates a 2.7.1 device and replaces old controls when the widget register
     },
   );
   assert.equal(devices[deviceId].legacyControlTokens, true);
+  const fingerprint = (value) =>
+    createHash("sha256").update(value).digest("hex");
+  const channelStatus = await invoke("/wsk/push/deviceEnabled", {
+    deviceId,
+    legacyTokenSha256: fingerprint(token),
+  });
+  assert.equal(channelStatus.json.legacyTokenRegistered, false);
+  assert.doesNotMatch(JSON.stringify(channelStatus), new RegExp(token));
+  assert.equal(
+    (
+      await invoke("/wsk/push/deviceEnabled", {
+        deviceId,
+        legacyTokenSha256: "invalid",
+      })
+    ).status,
+    400,
+  );
   const paths = {
     "electrical.switch.state": {
       controls: [{ token: "new-control-id" }],
@@ -333,6 +351,11 @@ test("migrates a 2.7.1 device and replaces old controls when the widget register
     },
   };
   fs.writeFileSync(devicesFile, JSON.stringify(updated));
+  const coexistStatus = await invoke("/wsk/push/deviceEnabled", {
+    deviceId,
+    legacyTokenSha256: fingerprint(secondLegacyToken),
+  });
+  assert.equal(coexistStatus.json.legacyTokenRegistered, true);
   assert.equal(
     (
       await invoke("/wsk/push/registerDevice", {
