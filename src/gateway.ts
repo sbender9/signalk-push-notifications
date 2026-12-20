@@ -59,7 +59,7 @@ export async function invokeGateway(
   payload: unknown
 ): Promise<string> {
   if (!baseUrl) {
-    baseUrl = 'https://api.wilhelmsk.com/push'
+    baseUrl = 'https://api.wilhelmsk.com/newpush'
   }
 
   const url = new URL(baseUrl)

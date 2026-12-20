@@ -38,7 +38,7 @@ test('uses the default gateway URL when none is provided', async (t) => {
   assert.equal(await invokeGateway(undefined, 'sendAlertPush', {}), 'ok')
   assert.equal(
     fetch.mock.calls[0].arguments[0].href,
-    'https://api.wilhelmsk.com/push/sendAlertPush'
+    'https://api.wilhelmsk.com/newpush/sendAlertPush'
   )
 })
 
