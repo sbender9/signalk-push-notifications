@@ -1,10 +1,10 @@
 {
   "name": "signalk-push-notifications",
-  "version": "2.7.1",
+  "version": "3.0.0",
   "description": "signalk-node-server plugin that pushes SignalK notifications to WilhelmSK",
   "main": "dist/index.js",
   "scripts": {
-    "test": "$NODE $npm_package_main",
+    "test": "node --test",
     "prettier": "prettier --write .",
     "lint": "eslint --fix --format compact .",
     "ci-lint": "eslint && prettier --check .",
