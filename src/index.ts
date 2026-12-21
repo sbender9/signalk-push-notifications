@@ -762,29 +762,30 @@ const start = (app: ServerAPI): Plugin => {
   function reportGatewayError(err: unknown, device: Device): void {
     if (err instanceof GatewayHttpError) {
       if (err.status === 429 && device.channelId) {
-        app.error(
-          `Push rate limit reached for ${device.deviceName ?? "device"}; the notification was not delivered.`,
-        );
+        const msg = `Push rate limit reached for ${device.deviceName ?? "device"}; the notification was not delivered.`;
+        app.error(msg);
+        app.setPluginError(msg);
         return;
       }
       if (err.status === 410 && device.channelId) {
-        app.error(
-          `APNs rejected the device token for ${device.deviceName ?? "device"}; reopen WilhelmSK to refresh its registration.`,
-        );
+        const msg = `APNs rejected the device token for ${device.deviceName ?? "device"}; reopen WilhelmSK to refresh its registration.`;
+        app.error(msg);
+        app.setPluginError(msg);
         return;
       }
       if (err.status === 403 && device.channelId) {
         if (!reportedChannels.has(device.channelId)) {
           reportedChannels.add(device.channelId);
-          app.error(
-            `Push channel for ${device.deviceName ?? "device"} was rejected. Re-register it in WilhelmSK.`,
-          );
+          const msg = `Push channel for ${device.deviceName ?? "device"} was rejected. Re-register it in WilhelmSK.`
+          app.error(msg);
+          app.setPluginError(msg);
         }
         return;
       }
       app.error(err.message);
     } else {
       app.error(err instanceof Error ? err.message : String(err));
+      app.setPluginError(err instanceof Error ? err.message : String(err));
     }
   }
 
