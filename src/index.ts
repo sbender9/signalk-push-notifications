@@ -47,6 +47,19 @@ interface Device {
   };
 }
 
+interface RemovedDevice {
+  channelId: string;
+  removedAt: number;
+}
+
+const REMOVED_BY_ADMIN = "Removed by the server administrator";
+
+// Opaque identifier for a device record, so admin listings never reveal raw
+// APNs tokens used as keys by legacy registrations.
+function opaqueDeviceId(key: string): string {
+  return createHash("sha256").update(key).digest("hex");
+}
+
 interface Control {
   token?: string;
 }
@@ -211,6 +224,13 @@ const start = (app: ServerAPI): Plugin => {
         return;
       }
 
+      const removed = readRemovedDevices();
+      const tombstone = removed[device.deviceId];
+      if (tombstone && tombstone.channelId === device.channelId) {
+        res.status(410).send(REMOVED_BY_ADMIN);
+        return;
+      }
+
       const devices = readJson(app, "devices", plugin.id);
       const legacyToken = req.body.legacyDeviceToken;
       if (
@@ -271,6 +291,11 @@ const start = (app: ServerAPI): Plugin => {
       if (legacy) delete devices[legacyToken];
       if (replaced) delete devices[previousDeviceId];
       reportedChannels.delete(device.channelId);
+      if (tombstone) {
+        // The device chose to enable push again with a new channel.
+        delete removed[device.deviceId];
+        saveJson(app, "removedDevices", plugin.id, removed);
+      }
       saveJson(
         app,
         "devices",
@@ -310,7 +335,13 @@ const start = (app: ServerAPI): Plugin => {
 
       const devices = readJson(app, "devices", plugin.id);
       const registered: Device | undefined = devices[key];
-      if (registered == null) {
+      if (
+        registered == null &&
+        device.deviceId !== undefined &&
+        readRemovedDevices()[device.deviceId] !== undefined
+      ) {
+        res.status(410).send(REMOVED_BY_ADMIN);
+      } else if (registered == null) {
         res.status(404);
         res.send("Not registered");
       } else {
@@ -364,6 +395,70 @@ const start = (app: ServerAPI): Plugin => {
       } else {
         delete devices[key];
         saveJson(app, "devices", plugin.id, devices, res);
+      }
+    });
+
+    // Admin-only: lists every registered device without exposing APNs tokens
+    // or channel credentials. Each entry's `id` is an opaque SHA-256 of its key.
+    router.post("/wsk/push/listDevices", (req: Request, res: Response) => {
+      if (!isAdminRequest(req)) {
+        res.status(403).send("Administrator access required");
+        return;
+      }
+      const requester = req.body?.deviceId;
+      const devices = readJson(app, "devices", plugin.id);
+      res.json(
+        Object.entries(devices).map(([key, device]) => ({
+          id: opaqueDeviceId(key),
+          // The relay device ID isn't a secret; legacy records have none.
+          ...(device.deviceId ? { deviceId: device.deviceId } : {}),
+          deviceName: device.deviceName ?? "Unknown Device",
+          secure: device.channelId !== undefined,
+          pathCount: Object.keys(device.registeredPaths ?? {}).length,
+          current:
+            typeof requester === "string" && device.deviceId === requester,
+        })),
+      );
+    });
+
+    // Admin-only: removes a device registration. Channel registrations are
+    // remembered so the device doesn't silently re-register the same channel
+    // on its next connection; enabling push on the device again creates a new
+    // channel and is allowed.
+    router.post("/wsk/push/removeDevice", (req: Request, res: Response) => {
+      if (!isAdminRequest(req)) {
+        res.status(403).send("Administrator access required");
+        return;
+      }
+      const id = req.body?.id;
+      if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) {
+        res.status(400).send("Invalid Request");
+        return;
+      }
+      const devices = readJson(app, "devices", plugin.id);
+      const key = Object.keys(devices).find((k) => opaqueDeviceId(k) === id);
+      if (key === undefined) {
+        res.status(404).send("Not registered");
+        return;
+      }
+      const device = devices[key];
+      app.debug(`admin removed push device ${device.deviceName}`);
+      const finish = (): void => {
+        delete devices[key];
+        if (device.channelId) reportedChannels.delete(device.channelId);
+        saveJson(app, "devices", plugin.id, devices, res, () => {
+          setupSubscriptions();
+        });
+      };
+      if (device.deviceId && device.channelId) {
+        const removed = readRemovedDevices();
+        removed[device.deviceId] = {
+          channelId: device.channelId,
+          removedAt: Date.now(),
+        };
+        saveJson(app, "removedDevices", plugin.id, removed, undefined, finish);
+      } else {
+        finish();
       }
     });
 
@@ -776,7 +871,7 @@ const start = (app: ServerAPI): Plugin => {
       if (err.status === 403 && device.channelId) {
         if (!reportedChannels.has(device.channelId)) {
           reportedChannels.add(device.channelId);
-          const msg = `Push channel for ${device.deviceName ?? "device"} was rejected. Re-register it in WilhelmSK.`
+          const msg = `Push channel for ${device.deviceName ?? "device"} was rejected. Re-register it in WilhelmSK.`;
           app.error(msg);
           app.setPluginError(msg);
         }
@@ -999,6 +1094,21 @@ const start = (app: ServerAPI): Plugin => {
 
       repeatingNotifications[repeatKey] = interval;
     }
+  }
+
+  function readRemovedDevices(): { [deviceId: string]: RemovedDevice } {
+    return readJson(app, "removedDevices", plugin.id) as unknown as {
+      [deviceId: string]: RemovedDevice;
+    };
+  }
+
+  // Requests from Signal K admin users are allowed. With security disabled
+  // there is no principal and every client is effectively an administrator.
+  function isAdminRequest(req: Request): boolean {
+    const principal = (req as any).skPrincipal;
+    if (principal) return principal.permissions === "admin";
+    const strategy = (app as any).securityStrategy;
+    return typeof strategy?.isDummy === "function" && strategy.isDummy();
   }
 
   function pathForPluginId(app: ServerAPI, id: string, name: string): string {
