@@ -174,12 +174,12 @@ test("registers channels securely and preserves existing path registrations", as
   assert.equal(fs.readFileSync(devicesFile, "utf8"), contents);
   assert.match(JSON.stringify(logs), /Could not restrict permissions/);
 
-  const open = t.mock.method(fs.promises, "open", async () => ({
-    chmod: async () => {
-      throw new Error("cannot secure file");
-    },
-    close: async () => {},
-  }));
+  const originalChmod = fs.fchmodSync;
+  let chmodCalls = 0;
+  const open = t.mock.method(fs, "fchmodSync", (fd, mode) => {
+    if (++chmodCalls === 2) throw new Error("cannot secure file");
+    originalChmod(fd, mode);
+  });
   const result = await send(device);
   open.mock.restore();
   assert.equal(result.status, 500);

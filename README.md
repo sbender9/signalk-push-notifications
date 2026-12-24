@@ -2,6 +2,11 @@
 
 Signal K server plugin that sends notifications to WilhelmSK.
 
+WilhelmSK's Notifications settings allow a device name to be chosen. The name
+is shared with the push relay and each registered Signal K server; other
+servers are updated when the device reconnects to them.
+Install an updated plugin on each server to accept name changes from the app.
+
 Server administrators can send a broadcast from WilhelmSK's Notifications >
 Server > Broadcast Push. It sends a normal alert to each device registered on
 that Signal K server, including legacy registrations. The server must have
