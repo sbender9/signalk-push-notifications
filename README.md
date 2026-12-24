@@ -2,6 +2,14 @@
 
 Signal K server plugin that sends notifications to WilhelmSK.
 
+Server administrators can send a broadcast from WilhelmSK's Notifications >
+Server > Broadcast Push. It sends a normal alert to each device registered on
+that Signal K server, including legacy registrations. The server must have
+remote push enabled. Results distinguish gateway acceptance, rejection and
+uncertain outcomes; acceptance does not guarantee delivery. A broadcast runs
+in the plugin process, so restarting the server interrupts it and loses its
+status. Do not retry an uncertain broadcast without considering duplicates.
+
 Enable remote push for a Signal K connection in WilhelmSK's Notification
 settings. The app registers a per-server channel ID and secret rather than an
 APNs device token. The plugin stores this bearer secret in its device file,

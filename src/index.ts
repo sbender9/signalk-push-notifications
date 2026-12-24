@@ -19,7 +19,7 @@ import { ServerAPI, Plugin, Delta } from "@signalk/server-api";
 import { Router, Request, Response } from "express";
 import { Socket, Server, createServer } from "net";
 import path from "path";
-import { createHash } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import fs from "fs";
 import * as _ from "lodash";
 import split = require("split");
@@ -122,6 +122,17 @@ interface APSContent {
   "interruption-level"?: string;
 }
 
+interface BroadcastJob {
+  id: string;
+  status: "running" | "completed" | "interrupted";
+  total: number;
+  attempted: number;
+  accepted: number;
+  rejected: number;
+  unknown: number;
+  completedAt?: number;
+}
+
 const start = (app: ServerAPI): Plugin => {
   const unsubscribes: (() => void)[] = [];
   const plugin: Plugin = {} as Plugin;
@@ -133,6 +144,8 @@ const start = (app: ServerAPI): Plugin => {
   const reportedChannels = new Set<string>();
   const switchStates: { [path: string]: any } = {};
   const repeatingNotifications: { [path: string]: NodeJS.Timeout } = {};
+  const broadcasts = new Map<string, BroadcastJob>();
+  const interruptedBroadcasts = new Set<string>();
 
   plugin.start = function (props: PluginConfig) {
     config = props;
@@ -421,6 +434,75 @@ const start = (app: ServerAPI): Plugin => {
       );
     });
 
+    router.post("/wsk/push/broadcast", (req: Request, res: Response) => {
+      if (!isAdminRequest(req)) {
+        res.status(403).send("Administrator access required");
+        return;
+      }
+      const { title, message } = req.body ?? {};
+      if (
+        typeof title !== "string" ||
+        typeof message !== "string" ||
+        !title.trim() ||
+        !message.trim() ||
+        title.length > 100 ||
+        message.length > 1000
+      ) {
+        res.status(400).send("Invalid title or message");
+        return;
+      }
+      const aps: APSContent = {
+        aps: { alert: { title, body: message }, sound: "default" },
+      };
+      if (Buffer.byteLength(JSON.stringify(aps)) > 4000) {
+        res.status(400).send("Notification is too large");
+        return;
+      }
+      if (config?.enableRemotePush === false) {
+        res.status(409).send("Remote push is disabled");
+        return;
+      }
+      for (const [id, job] of broadcasts) {
+        if (job.completedAt && Date.now() - job.completedAt > 60 * 60 * 1000) {
+          broadcasts.delete(id);
+        }
+      }
+      if ([...broadcasts.values()].some((job) => job.status === "running")) {
+        res.status(409).send("A broadcast is already in progress");
+        return;
+      }
+      if (broadcasts.size >= 20) {
+        res.status(429).send("Too many recent broadcasts; try again later");
+        return;
+      }
+      const devices = Object.values(readJson(app, "devices", plugin.id, true));
+      const job: BroadcastJob = {
+        id: randomUUID(),
+        status: "running",
+        total: devices.length,
+        attempted: 0,
+        accepted: 0,
+        rejected: 0,
+        unknown: 0,
+      };
+      broadcasts.set(job.id, job);
+      res.status(202).json({ id: job.id });
+      void runBroadcast(job, devices, aps);
+    });
+
+    router.post("/wsk/push/broadcastStatus", (req: Request, res: Response) => {
+      if (!isAdminRequest(req)) {
+        res.status(403).send("Administrator access required");
+        return;
+      }
+      const job = broadcasts.get(req.body?.id);
+      if (!job) {
+        res.status(404).send("Broadcast not found; delivery may have occurred");
+        return;
+      }
+      res.json(job);
+    });
+
     // Admin-only: removes a device registration. Channel registrations are
     // remembered so the device doesn't silently re-register the same channel
     // on its next connection; enabling push on the device again creates a new
@@ -563,6 +645,9 @@ const start = (app: ServerAPI): Plugin => {
   };
 
   plugin.stop = function (): void {
+    for (const job of broadcasts.values()) {
+      if (job.status === "running") interruptedBroadcasts.add(job.id);
+    }
     unsubscribes.forEach(function (func) {
       func();
     });
@@ -895,6 +980,105 @@ const start = (app: ServerAPI): Plugin => {
     );
   }
 
+  async function runBroadcast(
+    job: BroadcastJob,
+    devices: Device[],
+    aps: APSContent,
+  ): Promise<void> {
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < devices.length && !interruptedBroadcasts.has(job.id)) {
+        const device = devices[next++];
+        job.attempted++;
+        try {
+          let text: string;
+          if (device.channelId && device.channelSecret) {
+            text = await invokeGateway(
+              config.secureApiGatewayUrl,
+              "sendAlertPush",
+              {
+                kind: "alert",
+                aps,
+                channelId: device.channelId,
+                channelSecret: device.channelSecret,
+              },
+            );
+            const body = parseResponseBody(text);
+            if (body?.sent === true) job.accepted++;
+            else job.unknown++;
+          } else if (
+            device.deviceToken &&
+            typeof device.production === "boolean"
+          ) {
+            text = await invokeGateway(
+              config.apiGatewayUrl ??
+                "https://hgrql9alak.execute-api.us-east-1.amazonaws.com/prod",
+              "sendAlertPush",
+              {
+                type: "alert",
+                tokens: [
+                  { token: device.deviceToken, production: device.production },
+                ],
+                aps,
+              },
+            );
+            const response = parseResponseBody(text);
+            const body =
+              typeof response?.body === "string"
+                ? parseResponseBody(response.body)
+                : (response?.body ?? response);
+            const result = device.production ? body?.production : body?.dev;
+            if (
+              Array.isArray(result?.sent) &&
+              result.sent.length === 1 &&
+              Array.isArray(result?.failed) &&
+              result.failed.length === 0
+            ) {
+              job.accepted++;
+            } else if (
+              Array.isArray(result?.failed) &&
+              result.failed.length > 0
+            ) {
+              job.rejected++;
+            } else {
+              job.unknown++;
+            }
+          } else {
+            job.rejected++;
+            app.error(
+              "Cannot broadcast to a registration without push credentials",
+            );
+          }
+        } catch (error) {
+          if (
+            error instanceof GatewayHttpError &&
+            error.status >= 400 &&
+            error.status < 500
+          ) {
+            job.rejected++;
+          } else {
+            job.unknown++;
+          }
+          reportGatewayError(error, device);
+        }
+      }
+    };
+    try {
+      const results = await Promise.allSettled(
+        Array.from({ length: Math.min(10, devices.length) }, worker),
+      );
+      if (results.some((result) => result.status === "rejected")) {
+        interruptedBroadcasts.add(job.id);
+        app.error("Broadcast worker failed; delivery results are incomplete");
+      }
+    } finally {
+      job.status = interruptedBroadcasts.delete(job.id)
+        ? "interrupted"
+        : "completed";
+      job.completedAt = Date.now();
+    }
+  }
+
   function sendChannelPush(
     device: Device,
     payload: {
@@ -1120,6 +1304,7 @@ const start = (app: ServerAPI): Plugin => {
     app: ServerAPI,
     name: string,
     id: string,
+    strict = false,
   ): { [key: string]: Device } {
     let securingFile = false;
     try {
@@ -1136,7 +1321,8 @@ const start = (app: ServerAPI): Plugin => {
       }
       try {
         return JSON.parse(optionsAsString);
-      } catch {
+      } catch (error) {
+        if (strict) throw error;
         app.error("Could not parse JSON options");
         return {};
       }
@@ -1148,6 +1334,7 @@ const start = (app: ServerAPI): Plugin => {
       if (e.code && e.code === "ENOENT") {
         return {};
       }
+      if (strict) throw e;
       app.error(
         "Could not securely read options for plugin " +
           id +
