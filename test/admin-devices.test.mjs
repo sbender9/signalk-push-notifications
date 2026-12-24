@@ -67,6 +67,106 @@ const device = {
 };
 const legacyToken = "d".repeat(64);
 
+test("updates names only for existing registrations with matching credentials", async (t) => {
+  const { call, dir } = setup(t, { isDummy: () => false });
+  assert.equal((await call("/wsk/push/registerDevice", device)).status, 200);
+  const legacy = {
+    deviceToken: legacyToken,
+    deviceName: "Old",
+    production: true,
+  };
+  assert.equal((await call("/wsk/push/registerDevice", legacy)).status, 200);
+  const request = { ...device, deviceName: "Cabin iPad" };
+  assert.equal(
+    (
+      await call("/wsk/push/updateDeviceName", {
+        ...request,
+        channelSecret: "z".repeat(43),
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (await call("/wsk/push/updateDeviceName", { ...request, deviceName: "  " }))
+      .status,
+    400,
+  );
+  assert.equal(
+    (
+      await call("/wsk/push/updateDeviceName", {
+        ...request,
+        deviceName: "x".repeat(201),
+      })
+    ).status,
+    400,
+  );
+  assert.equal((await call("/wsk/push/updateDeviceName", request)).status, 200);
+  assert.equal(
+    (
+      await call("/wsk/push/updateDeviceName", {
+        deviceToken: legacyToken,
+        deviceName: "Legacy cabin",
+      })
+    ).status,
+    200,
+  );
+  const records = JSON.parse(
+    fs.readFileSync(
+      path.join(dir, "plugin-config-data", "push-notifications-devices.json"),
+    ),
+  );
+  assert.equal(records[device.deviceId].deviceName, "Cabin iPad");
+  assert.equal(records[device.deviceId].channelSecret, device.channelSecret);
+  assert.equal(records[legacyToken].deviceName, "Legacy cabin");
+  assert.equal(
+    (
+      await call(
+        "/wsk/push/removeDevice",
+        { id: sha256(device.deviceId) },
+        admin,
+      )
+    ).status,
+    200,
+  );
+  assert.equal((await call("/wsk/push/updateDeviceName", request)).status, 404);
+  assert.equal(
+    (await call("/wsk/push/listDevices", {}, admin)).message.length,
+    1,
+  );
+});
+
+test("overlapping renames preserve path changes and cannot restore a removed device", async (t) => {
+  const { call, dir } = setup(t, { isDummy: () => false });
+  await call("/wsk/push/registerDevice", device);
+  const paths = { "notifications.test": { policy: "instant" } };
+  const [rename, registerPaths] = await Promise.all([
+    call("/wsk/push/updateDeviceName", { ...device, deviceName: "Cabin" }),
+    call("/wsk/push/registerNotificationPaths", {
+      deviceId: device.deviceId,
+      paths,
+    }),
+  ]);
+  assert.equal(rename.status, 200);
+  assert.equal(registerPaths.status, 200);
+  const records = JSON.parse(
+    fs.readFileSync(
+      path.join(dir, "plugin-config-data", "push-notifications-devices.json"),
+    ),
+  );
+  assert.equal(records[device.deviceId].deviceName, "Cabin");
+  assert.deepEqual(records[device.deviceId].registeredPaths, paths);
+  const [removal, lateRename] = await Promise.all([
+    call("/wsk/push/removeDevice", { id: sha256(device.deviceId) }, admin),
+    call("/wsk/push/updateDeviceName", { ...device, deviceName: "Bridge" }),
+  ]);
+  assert.equal(removal.status, 200);
+  assert.equal(lateRename.status, 404);
+  assert.deepEqual(
+    (await call("/wsk/push/listDevices", {}, admin)).message,
+    [],
+  );
+});
+
 test("broadcasts are administrator-only and validate payloads before sending", async (t) => {
   const { call } = setup(t, { isDummy: () => false }, {});
   const fetch = t.mock.method(globalThis, "fetch", async () => {

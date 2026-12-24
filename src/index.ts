@@ -19,7 +19,7 @@ import { ServerAPI, Plugin, Delta } from "@signalk/server-api";
 import { Router, Request, Response } from "express";
 import { Socket, Server, createServer } from "net";
 import path from "path";
-import { createHash, randomUUID } from "crypto";
+import { createHash, randomUUID, timingSafeEqual } from "crypto";
 import fs from "fs";
 import * as _ from "lodash";
 import split = require("split");
@@ -383,6 +383,57 @@ const start = (app: ServerAPI): Plugin => {
             : {}),
         });
       }
+    });
+
+    router.post("/wsk/push/updateDeviceName", (req: Request, res: Response) => {
+      const { deviceId, channelId, channelSecret, deviceToken, deviceName } =
+        req.body ?? {};
+      if (
+        typeof deviceName !== "string" ||
+        !deviceName.trim() ||
+        deviceName.length > 200 ||
+        (deviceId !== undefined
+          ? typeof deviceId !== "string" ||
+            !/^[A-Za-z0-9_-]{43}$/.test(deviceId) ||
+            typeof channelId !== "string" ||
+            !/^[A-Za-z0-9_-]{43}$/.test(channelId) ||
+            typeof channelSecret !== "string" ||
+            !/^[A-Za-z0-9_-]{43}$/.test(channelSecret)
+          : typeof deviceToken !== "string" ||
+            !/^[0-9a-fA-F]{64,200}$/.test(deviceToken))
+      ) {
+        res.status(400).send("Invalid Request");
+        return;
+      }
+      const devices = readJson(app, "devices", plugin.id, true);
+      const device = devices[deviceId ?? deviceToken];
+      if (!device) {
+        res.status(404).send("Not registered");
+        return;
+      }
+      if (
+        deviceId !== undefined &&
+        (device.channelId !== channelId ||
+          typeof device.channelSecret !== "string" ||
+          !/^[A-Za-z0-9_-]{43}$/.test(device.channelSecret) ||
+          !timingSafeEqual(
+            Buffer.from(device.channelSecret),
+            Buffer.from(channelSecret),
+          ))
+      ) {
+        res.status(403).send("Invalid credentials");
+        return;
+      }
+      if (deviceId === undefined && device.channelId) {
+        res.status(403).send("Invalid credentials");
+        return;
+      }
+      if (device.deviceName === deviceName) {
+        res.send("Success\n");
+        return;
+      }
+      device.deviceName = deviceName;
+      saveJson(app, "devices", plugin.id, devices, res);
     });
 
     router.post("/wsk/push/unregisterDevice", (req: Request, res: Response) => {
@@ -1354,39 +1405,37 @@ const start = (app: ServerAPI): Plugin => {
     cb?: () => void,
     result?: object,
   ): void {
-    const write = async (): Promise<void> => {
-      const file = await fs.promises.open(
+    try {
+      // Reads and mutations are synchronous too, so no request can write an
+      // older snapshot over a concurrent rename, registration, or removal.
+      const file = fs.openSync(
         pathForPluginId(app, id, name),
         fs.constants.O_CREAT | fs.constants.O_RDWR,
         0o600,
       );
       try {
-        await file.chmod(0o600);
-        await file.truncate(0);
-        await file.writeFile(JSON.stringify(json, null, 2));
+        fs.fchmodSync(file, 0o600);
+        fs.ftruncateSync(file, 0);
+        fs.writeFileSync(file, JSON.stringify(json, null, 2));
       } finally {
-        await file.close();
+        fs.closeSync(file);
       }
-    };
-
-    void write().then(
-      () => {
-        if (res) {
-          res.send(result ?? "Success\n");
-        }
-        if (cb) {
-          cb();
-        }
-      },
-      (err: Error) => {
-        app.debug(err.stack || err.toString());
-        app.error(err.message || err.toString());
-        if (res) {
-          res.status(500);
-          res.send(err.message || err.toString());
-        }
-      },
-    );
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      app.debug(error.stack || error.toString());
+      app.error(error.message || error.toString());
+      if (res) {
+        res.status(500);
+        res.send(error.message || error.toString());
+      }
+      return;
+    }
+    if (res) {
+      res.send(result ?? "Success\n");
+    }
+    if (cb) {
+      cb();
+    }
   }
 
   function send_background_push(
